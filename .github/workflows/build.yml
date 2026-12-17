@@ -1,0 +1,289 @@
+name: Build AutoDebris
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+
+      - name: Create project files
+        run: |
+          mkdir -p src/main/java/com/example/autodebris src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'autodebris'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.4
+          loader_version=0.18.4
+          fabric_version=0.141.1+1.21.11
+          mod_version=1.0.0
+          maven_group=com.example
+          archives_base_name=autodebris
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+          }
+          version = project.mod_version
+          group = project.maven_group
+          base { archivesName = project.archives_base_name }
+          repositories { mavenCentral() }
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": inputs.properties.version }
+          }
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+              it.options.encoding = 'UTF-8'
+          }
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "autodebris",
+            "version": "${version}",
+            "name": "Auto Debris",
+            "description": "Goes to the Nether and mines all Ancient Debris automatically. Invulnerable while active.",
+            "authors": ["You"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": { "main": ["com.example.autodebris.AutoDebrisMod"] },
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > src/main/java/com/example/autodebris/AutoDebrisMod.java <<'EOF'
+          package com.example.autodebris;
+
+          import com.mojang.brigadier.exceptions.CommandSyntaxException;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.minecraft.block.BlockState;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.command.CommandManager;
+          import net.minecraft.server.command.ServerCommandSource;
+          import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.server.world.ServerWorld;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.world.World;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.UUID;
+
+          public class AutoDebrisMod implements ModInitializer {
+              static final Map<UUID, Miner> MINERS = new HashMap<>();
+
+              @Override
+              public void onInitialize() {
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
+                      dispatcher.register(CommandManager.literal("debris")
+                          .then(CommandManager.literal("start").executes(ctx -> start(ctx.getSource())))
+                          .then(CommandManager.literal("stop").executes(ctx -> stop(ctx.getSource())))));
+
+                  ServerTickEvents.END_SERVER_TICK.register(server -> {
+                      for (Miner m : new ArrayList<>(MINERS.values())) m.tick(server);
+                  });
+
+                  // No damage at all while the miner is active
+                  ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) ->
+                      !(entity instanceof ServerPlayerEntity p && MINERS.containsKey(p.getUuid())));
+              }
+
+              static void say(ServerCommandSource src, String msg) {
+                  src.sendFeedback(() -> Text.literal(msg), false);
+              }
+
+              static int start(ServerCommandSource src) throws CommandSyntaxException {
+                  ServerPlayerEntity p = src.getPlayerOrThrow();
+                  if (MINERS.containsKey(p.getUuid())) { say(src, "Already running. Use /debris stop"); return 0; }
+                  MinecraftServer server = src.getServer();
+                  ServerWorld world = src.getWorld();
+                  ServerWorld nether = server.getWorld(World.NETHER);
+                  if (nether == null) { say(src, "Nether is not available."); return 0; }
+                  if (world != nether) {
+                      if (world.getRegistryKey() != World.OVERWORLD) { say(src, "Run this in the Overworld or the Nether."); return 0; }
+                      p.teleport(nether, p.getX() / 8.0, 40.0, p.getZ() / 8.0, Set.of(), p.getYaw(), p.getPitch(), true);
+                      world = nether;
+                  }
+                  Miner m = new Miner(p.getUuid(), world, p.getAbilities().allowFlying);
+                  p.getAbilities().allowFlying = true;
+                  p.getAbilities().flying = true;
+                  p.sendAbilitiesUpdate();
+                  MINERS.put(p.getUuid(), m);
+                  say(src, "Auto Debris started. No damage. Use /debris stop to stop.");
+                  return 1;
+              }
+
+              static int stop(ServerCommandSource src) throws CommandSyntaxException {
+                  ServerPlayerEntity p = src.getPlayerOrThrow();
+                  Miner m = MINERS.remove(p.getUuid());
+                  if (m == null) { say(src, "Not running."); return 0; }
+                  m.restore(p);
+                  say(src, "Stopped. Ancient Debris collected: " + m.found);
+                  return 1;
+              }
+
+              static class Miner {
+                  static final int[] DX = {1, 0, -1, 0};
+                  static final int[] DZ = {0, 1, 0, -1};
+                  static final int Y_LEVEL = 15;
+
+                  final UUID id;
+                  final ServerWorld world;
+                  final boolean hadFly;
+                  final Set<BlockPos> ignored = new HashSet<>();
+                  BlockPos target = null;
+                  int ticks = 0, found = 0, dir = 0, moved = 0, turns = 0, leg = 40;
+
+                  Miner(UUID id, ServerWorld world, boolean hadFly) {
+                      this.id = id;
+                      this.world = world;
+                      this.hadFly = hadFly;
+                  }
+
+                  void restore(ServerPlayerEntity p) {
+                      p.getAbilities().allowFlying = hadFly;
+                      if (!hadFly) p.getAbilities().flying = false;
+                      p.sendAbilitiesUpdate();
+                  }
+
+                  void tick(MinecraftServer server) {
+                      ServerPlayerEntity p = server.getPlayerManager().getPlayer(id);
+                      if (p == null || !p.isAlive()) { MINERS.remove(id); return; }
+                      ticks++;
+                      if (ticks % 2 != 0) return;
+
+                      if (target != null && !world.getBlockState(target).isOf(Blocks.ANCIENT_DEBRIS)) target = null;
+                      if (target == null && ticks % 10 == 0) target = scan(p.getBlockPos());
+
+                      BlockPos cur = p.getBlockPos();
+                      BlockPos goal = target != null ? target : explore(cur);
+                      advance(p, cur, goal);
+                  }
+
+                  BlockPos explore(BlockPos cur) {
+                      if (cur.getY() != Y_LEVEL) return new BlockPos(cur.getX(), Y_LEVEL, cur.getZ());
+                      if (moved >= leg) {
+                          dir = (dir + 1) % 4;
+                          moved = 0;
+                          turns++;
+                          if (turns % 2 == 0) leg += 40;
+                      }
+                      moved++;
+                      return cur.add(DX[dir] * 8, 0, DZ[dir] * 8);
+                  }
+
+                  BlockPos scan(BlockPos c) {
+                      BlockPos.Mutable m = new BlockPos.Mutable();
+                      BlockPos best = null;
+                      double bd = Double.MAX_VALUE;
+                      int r = 24;
+                      for (int x = c.getX() - r; x <= c.getX() + r; x++) {
+                          for (int z = c.getZ() - r; z <= c.getZ() + r; z++) {
+                              if (!world.getChunkManager().isChunkLoaded(x >> 4, z >> 4)) continue;
+                              for (int y = Math.max(6, c.getY() - r); y <= Math.min(120, c.getY() + r); y++) {
+                                  m.set(x, y, z);
+                                  if (world.getBlockState(m).isOf(Blocks.ANCIENT_DEBRIS) && !ignored.contains(m)) {
+                                      double d = m.getSquaredDistance(c);
+                                      if (d < bd) { bd = d; best = m.toImmutable(); }
+                                  }
+                              }
+                          }
+                      }
+                      return best;
+                  }
+
+                  void advance(ServerPlayerEntity p, BlockPos cur, BlockPos goal) {
+                      int dx = goal.getX() - cur.getX();
+                      int dy = goal.getY() - cur.getY();
+                      int dz = goal.getZ() - cur.getZ();
+                      if (dx == 0 && dy == 0 && dz == 0) return;
+                      BlockPos next;
+                      if (dx != 0 && Math.abs(dx) >= Math.abs(dz)) next = cur.add(Integer.signum(dx), 0, 0);
+                      else if (dz != 0) next = cur.add(0, 0, Integer.signum(dz));
+                      else next = cur.add(0, Integer.signum(dy), 0);
+
+                      boolean ok = next.getY() >= 6 && next.getY() <= 120 && clear(p, next) && clear(p, next.up());
+                      if (!ok) {
+                          if (target != null) { ignored.add(target); target = null; }
+                          else { dir = (dir + 1) % 4; moved = 0; }
+                          return;
+                      }
+                      p.networkHandler.requestTeleport(next.getX() + 0.5, next.getY(), next.getZ() + 0.5, p.getYaw(), p.getPitch());
+                  }
+
+                  // Removes the block if possible. Only Ancient Debris is kept; everything else just disappears.
+                  boolean clear(ServerPlayerEntity p, BlockPos pos) {
+                      BlockState s = world.getBlockState(pos);
+                      if (s.isAir() || !s.getFluidState().isEmpty()) return true;
+                      if (s.isOf(Blocks.BEDROCK)) return false;
+                      boolean debris = s.isOf(Blocks.ANCIENT_DEBRIS);
+                      world.breakBlock(pos, false, p);
+                      if (debris) {
+                          found++;
+                          p.giveItemStack(new ItemStack(Items.ANCIENT_DEBRIS));
+                          p.sendMessage(Text.literal("Ancient Debris: " + found), true);
+                      }
+                      return true;
+                  }
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle build --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autodebris-jar
+          path: build/libs/autodebris-1.0.0.jar
+
